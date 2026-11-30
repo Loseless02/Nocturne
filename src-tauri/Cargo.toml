@@ -1,6 +1,6 @@
 [package]
 name = "nocturne"
-version = "0.1.0"
+version = "0.1.1"
 description = "Nocturne - fast local password manager"
 authors = ["atherion"]
 edition = "2021"

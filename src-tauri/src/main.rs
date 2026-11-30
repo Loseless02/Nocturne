@@ -527,6 +527,24 @@ fn quit_app(app: AppHandle) {
     quit(&app);
 }
 
+/// Window sizes are in 100% pixels. At 150-200% a laptop screen has fewer of those than the
+/// window asks for, which pushed the title bar buttons off screen. Shrink the window (and its
+/// minimum) to the work area and centre it again.
+fn fit_to_screen(w: &tauri::WebviewWindow, min_w: f64, min_h: f64) {
+    let Ok(Some(monitor)) = w.current_monitor() else { return };
+    let Ok(size) = w.outer_size() else { return };
+    let scale = monitor.scale_factor();
+    let area = monitor.work_area().size.to_logical::<f64>(scale);
+    let size = size.to_logical::<f64>(scale);
+    if size.width <= area.width && size.height <= area.height {
+        return;
+    }
+    let (fw, fh) = (size.width.min(area.width), size.height.min(area.height));
+    let _ = w.set_min_size(Some(tauri::LogicalSize::new(min_w.min(fw), min_h.min(fh))));
+    let _ = w.set_size(tauri::LogicalSize::new(fw, fh));
+    let _ = w.center();
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| show_main(app)))
@@ -556,6 +574,9 @@ fn main() {
                 path: dir.join("vault.noct"),
             });
 
+            if let Some(w) = app.get_webview_window("main") {
+                fit_to_screen(&w, 900.0, 580.0);
+            }
             let _ = app.global_shortcut().register(hotkey());
 
             let open_i = MenuItem::with_id(app, "show", "Open Nocturne", true, None::<&str>)?;

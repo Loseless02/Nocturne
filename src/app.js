@@ -1222,7 +1222,7 @@ function renderSettings(c) {
       </div>
     </div>
     <div class="card glass"><h3>About</h3>
-      <p class="card-sub">Nocturne 0.1.0. ${entries().length} logins. Vault file: <span class="mono" id="vpath" style="user-select:text"></span></p>
+      <p class="card-sub">Nocturne 0.1.1. ${entries().length} logins. Vault file: <span class="mono" id="vpath" style="user-select:text"></span></p>
       <div class="btn-row"><button class="btn" data-act="lock">${I.lock}Lock now</button><button class="btn danger" data-act="quit">${I.power}Quit Nocturne</button></div>
     </div>
   </div>`;

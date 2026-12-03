@@ -214,7 +214,7 @@ function modal(html, { cls = '', onMount } = {}) {
     setTimeout(() => { ov.remove(); prevFocus?.focus?.(); }, 140);
   };
   ov._close = close;
-  ov.addEventListener('mousedown', (e) => { if (e.target === ov) close(); });
+  ov.addEventListener('mousedown', (e) => { if (e.target === ov) ov._close(); });
   $('#modal-root').appendChild(ov);
   onMount?.(ov.firstElementChild, close);
   const first = ov.querySelector('[autofocus]') || ov.querySelector('input, textarea, button.primary');
@@ -625,7 +625,7 @@ function updateList() {
     const none = !entries().length;
     list.innerHTML = `<div class="empty"><div class="em-ico">${none ? I.key : I.search}</div>
       <h3>${none ? 'Your vault is empty' : 'No matches'}</h3>
-      <p>${none ? 'Add a login in seconds, or bring everything over from your browser or another password manager.' : `Nothing matches “${esc(S.query)}”${S.filter ? ' with this filter' : ''}.`}</p>
+      <p>${none ? 'Add a login in seconds, or drop a browser export or your old passwords .txt on this window.' : `Nothing matches “${esc(S.query)}”${S.filter ? ' with this filter' : ''}.`}</p>
       <div class="btn-row" style="justify-content:center">${none ? `<button class="btn primary" data-act="new">${I.plus}Add login</button><button class="btn" data-act="import">${I.upload}Import file</button>` : `<button class="btn primary" data-act="new-from-q">${I.plus}Add “${esc(S.query.slice(0, 24))}”</button>`}</div></div>`;
     return;
   }
@@ -1199,7 +1199,7 @@ function renderSettings(c) {
       <div class="set-row"><div class="set-l">Background animation<small>Slow drifting light behind the glass</small></div>${tog('anim')}</div>
     </div>
     <div class="card glass"><h3>Import & export</h3>
-      <p class="card-sub">Import CSV from Chrome, Edge, Brave, Firefox, Bitwarden, 1Password, LastPass or Proton Pass, Bitwarden JSON, or a Nocturne backup.</p>
+      <p class="card-sub">Import a CSV from Brave, Chrome, Edge, Firefox, Bitwarden, 1Password, LastPass or Proton Pass, a notes .txt in any layout, Bitwarden JSON, or a Nocturne backup. You can also drop the file on the window. You check every login before anything is saved.</p>
       <div class="btn-row">
         <button class="btn" data-act="import">${I.upload}Import file</button>
         <button class="btn" data-act="export-backup">${I.download}Encrypted backup (.noct)</button>
@@ -1268,33 +1268,272 @@ async function changeMaster() {
 }
 
 const today = () => new Date().toISOString().slice(0, 10);
+// ---------------------------------------------------------------- import (picker, drag-and-drop, review)
+const IMPORT_EXT = /\.(csv|tsv|txt|json|md|noct)$/i;
+const fileName = (p) => p.split(/[\\/]/).pop();
+
 async function doImport() {
   try {
-    const path = await invoke('pick_open', { title: 'Import logins', exts: ['csv', 'json', 'noct', 'txt'] });
-    if (!path) return;
-    let incoming;
-    if (/\.noct$/i.test(path)) {
-      const pw = await promptDialog({ title: 'Unlock backup', label: 'Master password of that backup', type: 'password', ok: 'Unlock' });
-      if (pw == null) return;
-      incoming = JSON.parse(await invoke('decrypt_backup', { path, password: pw })).entries || [];
-    } else incoming = parseImport(path, await invoke('read_text', { path }));
-    const key = (e) => [String(e.title || '').toLowerCase(), (e.username || e.email || e.phone || '').toLowerCase(), e.password || ''].join('\u0000');
-    const have = new Set(entries().map(key));
-    const fresh = [];
-    for (const raw of incoming) { const e = normalizeEntry({ ...raw, id: undefined }); const k = key(e); if (!have.has(k)) { have.add(k); fresh.push(e); } }
-    const dup = incoming.length - fresh.length;
-    if (!fresh.length) { toast(incoming.length ? 'Everything in that file is already in your vault' : 'No logins found in that file', { type: 'warn' }); return; }
-    if (!(await confirmDialog({ title: `Import ${fresh.length} login${fresh.length > 1 ? 's' : ''}?`, body: `From <b>${esc(path.split(/[\\/]/).pop())}</b>${dup ? `. ${dup} duplicate${dup > 1 ? 's' : ''} will be skipped` : ''}.${/\.(csv|json|txt)$/i.test(path) ? '<br><br>That file holds your passwords in plain text. Delete it once the import is done.' : ''}`, ok: 'Import' }))) return;
-    S.vault.entries.push(...fresh);
-    save();
-    S.filter = null; S.query = '';
-    setView('all');
-    renderSide();
-    toast(`Imported ${fresh.length} login${fresh.length > 1 ? 's' : ''}`);
-    await refreshScores(fresh);
-    if (set().autoBreach) checkBreaches(fresh, true);
+    const path = await invoke('pick_open', { title: 'Import logins', exts: ['csv', 'txt', 'json', 'noct', 'tsv'] });
+    if (path) await importPaths([path]);
   } catch (x) { toast(String(x.message || x), { type: 'bad', duration: 6000 }); }
 }
+
+/** Read every file, then show one review screen for all of them. Nothing is saved before the user says so. */
+async function importPaths(paths) {
+  if (!S.vault) { toast('Unlock Nocturne first, then drop the file again', { type: 'warn' }); return; }
+  if (topModal()) { toast('Close the open dialog first', { type: 'warn' }); return; }
+  const files = [];
+  for (const path of paths) {
+    const name = fileName(path);
+    if (!IMPORT_EXT.test(name) && /\.[^.]+$/.test(name)) { toast(`${name}: not a file Nocturne can import`, { type: 'warn', sub: 'CSV, TXT, JSON or a .noct backup' }); continue; }
+    try {
+      if (/\.noct$/i.test(name)) {
+        const pw = await promptDialog({ title: `Unlock ${name}`, label: 'Master password of that backup', type: 'password', ok: 'Unlock' });
+        if (pw == null) continue;
+        const list = JSON.parse(await invoke('decrypt_backup', { path, password: pw })).entries || [];
+        files.push({ name, entries: list, leftover: [], kind: 'backup' });
+      } else files.push({ name, ...parseImport(name, await invoke('read_text', { path }), KNOWN) });
+    } catch (x) { toast(`${name}: ${x.message || x}`, { type: 'bad', duration: 6000 }); }
+  }
+  const found = files.reduce((n, f) => n + f.entries.length + f.leftover.length, 0);
+  if (!files.length) return;
+  if (!found) { toast(`No logins found in ${files.length > 1 ? 'those files' : files[0].name}`, { type: 'warn' }); return; }
+  reviewImport(files);
+}
+
+const IR_LOGIN = { username: 'Username', email: 'Email', phone: 'Phone' };
+const lc = (s) => String(s || '').trim().toLowerCase();
+
+function reviewImport(files) {
+  // Index the vault once: exact copies are skipped, same account with another password is asked about.
+  const exact = new Set(), byAccount = new Map();
+  for (const e of entries()) {
+    const acc = lc(e.title) + '\u0000' + lc(loginOf(e));
+    exact.add(acc + '\u0000' + e.password);
+    if (loginOf(e)) byAccount.set(acc, e);
+  }
+  const rows = [];
+  for (const f of files) for (const raw of f.entries) {
+    const e = normalizeEntry({ ...raw, id: undefined });
+    if (!String(raw.title || '').trim() && !titleFromUrl(e.url)) e.title = '';
+    rows.push({ e, src: f.name, kind: f.kind, where: raw._where || '', source: raw._source || '', guess: new Set(raw._guess || []), on: true, mode: 'new', touched: false });
+  }
+  const leftovers = files.filter((f) => f.leftover.length).map((f) => ({ name: f.name, lines: f.leftover }));
+  let keepLeft = true, showPw = false, filter = 'all', dirty = false;
+
+  const status = (r, i) => {
+    const e = r.e, acc = lc(e.title) + '\u0000' + lc(loginOf(e));
+    r.key = acc + '\u0000' + e.password;
+    r.dup = exact.has(r.key) ? 'vault' : rows.findIndex((o) => o.key === r.key) < i ? 'file' : '';
+    const old = !r.dup && loginOf(e) && byAccount.get(acc);
+    r.conflict = old && old.password !== e.password ? old : null;
+    const out = [];
+    if (r.dup === 'vault') out.push(['dup', 'Already in your vault, skipped']);
+    if (r.dup === 'file') out.push(['dup', 'Listed twice in this import, skipped']);
+    if (r.conflict) out.push(['warn', `You already have ${old.title} · ${loginOf(old)} with a different password`]);
+    if (!e.password && !e.totp && !e.codes.length) out.push(['bad', loginOf(e) ? 'No password found' : 'No password and no login found']);
+    else if (!loginOf(e)) out.push(['warn', 'Only a password: no username, email or phone found']);
+    if (!e.title.trim()) out.push(['warn', 'No service name']);
+    const g = [...r.guess].filter((k) => ['title', 'username', 'email', 'phone', 'password', 'notes'].includes(k));
+    if (g.length && !r.touched && !r.dup) out.push(['info', `Guessed the ${g.map((k) => ({ title: 'service', notes: 'note' }[k] || k)).join(', ')} from your notes. Is it right?`]);
+    if (/^\s|\s$/.test(e.password)) out.push(['warn', 'Password starts or ends with a space']);
+    r.issues = out;
+    r.look = out.some(([t]) => t !== 'dup');
+    return out;
+  };
+  rows.forEach((r, i) => { status(r, i); r.on = !r.dup && !!(r.e.password || loginOf(r.e) || r.e.totp); });
+
+  const extras = (e) => [
+    e.totp && '2FA',
+    e.codes.length && `${e.codes.length} backup code${e.codes.length > 1 ? 's' : ''}`,
+    ...e.fields.map((f) => `${f.label}: ${f.secret && !showPw ? '••••' : f.value}`),
+    e.email && e.username && `Email: ${e.email}`,
+    e.phone && (e.username || e.email) && `Phone: ${e.phone}`,
+    e.notes && `Note: ${e.notes.split('\n')[0].slice(0, 40)}${e.notes.length > 40 || e.notes.includes('\n') ? '…' : ''}`,
+    e.tags.length && `Tag: ${e.tags.join(', ')}`,
+  ].filter(Boolean);
+
+  const issueHtml = (r) => r.issues.map(([t, m]) => `<span class="ir-flag ${t}">${t === 'info' ? I.sparkle : t === 'dup' ? I.copy : I.alert}${esc(m)}</span>`).join('');
+  const metaHtml = (r) => `${issueHtml(r)}${extras(r.e).map((x) => `<span class="ir-x">${esc(x)}</span>`).join('')}`;
+  const rowHtml = (r, i) => {
+    const e = r.e, lt = e.username ? 'username' : e.email ? 'email' : e.phone ? 'phone' : '';
+    return `<div class="ir${r.on ? '' : ' off'}" data-i="${i}">
+      <label class="ir-check"><input type="checkbox" data-k="on" ${r.on ? 'checked' : ''} aria-label="Save ${esc(e.title || 'this login')}"><i>${I.check}</i></label>
+      <input class="input sm" data-k="title" value="${esc(e.title)}" placeholder="Service name" aria-label="Service" spellcheck="false">
+      <div class="ir-login"><input class="input sm" data-k="login" value="${esc(loginOf(e))}" placeholder="Username, email or phone" aria-label="Login" spellcheck="false"><span class="ir-lt">${lt ? IR_LOGIN[lt] : ''}</span></div>
+      <div class="ir-pw"><input class="input sm mono" data-k="password" type="${showPw ? 'text' : 'password'}" value="${esc(e.password)}" placeholder="No password" aria-label="Password" spellcheck="false" autocomplete="off"><button class="icon-btn sm" data-ir="eye" aria-label="Show password">${I.eye}</button></div>
+      <input class="input sm" data-k="url" value="${esc(e.url)}" placeholder="Website" aria-label="Website" spellcheck="false">
+      <div class="ir-meta">${metaHtml(r)}</div>
+      <div class="ir-foot">
+        ${r.conflict ? `<div class="seg sm" role="group" aria-label="What to do with the existing login"><button data-ir="mode" data-m="new" class="${r.mode === 'new' ? 'on' : ''}">Add as new</button><button data-ir="mode" data-m="update" class="${r.mode === 'update' ? 'on' : ''}">Update password</button></div>` : ''}
+        <span class="ir-src">${esc(r.src)}${r.where ? ` · ${esc(r.where)}` : ''}</span>
+        ${r.source ? `<button class="btn ghost sm" data-ir="src">Show the original text</button>` : ''}
+      </div>
+      ${r.source ? `<pre class="ir-raw" hidden>${esc(r.source)}</pre>` : ''}
+    </div>`;
+  };
+
+  const counts = () => {
+    const look = rows.filter((r) => r.look && !r.dup).length, dup = rows.filter((r) => r.dup).length, on = rows.filter((r) => r.on).length;
+    return { look, dup, on, all: rows.length };
+  };
+  const leftCount = leftovers.reduce((n, l) => n + l.lines.length, 0);
+  const total = counts();
+  const head = files.map((f) => f.name).join(', ');
+
+  modal(`
+    <div class="modal-head"><div><h2>Check before saving</h2><p class="ir-sub">${esc(head)} · ${total.all} login${total.all === 1 ? '' : 's'} found${leftCount ? `, ${leftCount} line${leftCount > 1 ? 's' : ''} not placed` : ''}. Nothing is saved until you press Save.</p></div><button class="icon-btn" data-ir="close" aria-label="Close">${I.x}</button></div>
+    <div class="ir-bar">
+      <div class="seg" role="tablist" aria-label="Show">
+        <button data-ir="f" data-f="all" class="on">All <b data-c="all">${total.all}</b></button>
+        <button data-ir="f" data-f="look">Needs a look <b data-c="look">${total.look}</b></button>
+        <button data-ir="f" data-f="dup">Duplicates <b data-c="dup">${total.dup}</b></button>
+        <button data-ir="f" data-f="off">Not saving</button>
+      </div>
+      <span class="grow"></span>
+      <button class="btn ghost sm" data-ir="all-on">Select all</button>
+      <button class="btn ghost sm" data-ir="all-off">Select none</button>
+      <button class="btn sm" data-ir="eye-all">${I.eye}<span>Show passwords</span></button>
+    </div>
+    <div class="ir-cols" aria-hidden="true"><span></span><span>Service</span><span>Login</span><span>Password</span><span>Website</span></div>
+    <div class="modal-body ir-list">${rows.map(rowHtml).join('')}
+      ${leftCount ? `<div class="ir-left">
+        <div class="ir-left-head">${I.note}<div><b>${leftCount} line${leftCount > 1 ? 's' : ''} Nocturne could not match to a login</b><span>They might be notes, or a login written in a way it did not recognise.</span></div></div>
+        ${leftovers.map((l) => `<pre>${l.lines.map((x) => `<span class="dim">${esc(l.name)}:${x.line}</span>  ${esc(x.text)}`).join('\n')}</pre>`).join('')}
+        <label class="ir-keep"><span class="switch"><input type="checkbox" data-ir="keep" checked><i></i></span>Keep them as one note so nothing is lost</label>
+      </div>` : ''}
+    </div>
+    <div class="modal-foot"><span class="left"><kbd>Ctrl</kbd><kbd>Enter</kbd> saves</span><button class="btn ghost" data-ir="close">Cancel</button><button class="btn primary" data-ir="save"></button></div>`,
+  { cls: 'xl', onMount: (m, close) => {
+    const list = $('.ir-list', m);
+    const rowEl = (i) => list.querySelector(`.ir[data-i="${i}"]`);
+    const refreshCounts = () => {
+      const c = counts();
+      for (const k of ['all', 'look', 'dup']) $(`[data-c="${k}"]`, m).textContent = c[k];
+      const extra = keepLeft && leftCount ? 1 : 0;
+      const n = c.on + extra;
+      const b = $('[data-ir="save"]', m);
+      b.textContent = n ? `Save ${c.on} login${c.on === 1 ? '' : 's'}${extra ? ' + note' : ''}` : 'Nothing selected';
+      b.disabled = !n;
+    };
+    const applyFilter = () => {
+      rows.forEach((r, i) => {
+        const show = filter === 'all' || (filter === 'look' && r.look && !r.dup) || (filter === 'dup' && r.dup) || (filter === 'off' && !r.on);
+        rowEl(i).hidden = !show;
+      });
+      const l = $('.ir-left', m); if (l) l.hidden = filter !== 'all' && filter !== 'look';
+    };
+    const repaint = (i) => {
+      const r = rows[i], el = rowEl(i);
+      status(r, i);
+      el.querySelector('.ir-meta').innerHTML = metaHtml(r);
+      el.classList.toggle('off', !r.on);
+      const lt = r.e.username ? 'username' : r.e.email ? 'email' : r.e.phone ? 'phone' : '';
+      el.querySelector('.ir-lt').textContent = lt ? IR_LOGIN[lt] : '';
+      refreshCounts();
+    };
+    refreshCounts();
+
+    list.addEventListener('input', (ev) => {
+      const t = ev.target, el = t.closest('.ir'); if (!el) return;
+      const i = +el.dataset.i, r = rows[i], k = t.dataset.k;
+      dirty = true;
+      if (k === 'on') { r.on = t.checked; repaint(i); return; }
+      r.touched = true;
+      if (k === 'login') {
+        const v = t.value.trim(), type = v ? detectLoginType(v) : '';
+        const prev = r.e.username ? 'username' : r.e.email ? 'email' : r.e.phone ? 'phone' : '';
+        if (prev) r.e[prev] = '';
+        if (type) r.e[type] = v;
+      } else r.e[k] = k === 'password' ? t.value : t.value.trim();
+      repaint(i);
+    });
+    m.addEventListener('click', (ev) => {
+      const b = ev.target.closest('[data-ir]'); if (!b) return;
+      const el = b.closest('.ir'), i = el ? +el.dataset.i : -1;
+      switch (b.dataset.ir) {
+        case 'close': m.closest('.overlay')._close(); break;
+        case 'save': doSave(); break;
+        case 'f': filter = b.dataset.f; $$('[data-ir="f"]', m).forEach((x) => x.classList.toggle('on', x === b)); applyFilter(); list.scrollTop = 0; break;
+        case 'all-on': case 'all-off': rows.forEach((r, j) => { if (!rowEl(j).hidden) { r.on = b.dataset.ir === 'all-on'; rowEl(j).querySelector('[data-k="on"]').checked = r.on; rowEl(j).classList.toggle('off', !r.on); } }); dirty = true; refreshCounts(); break;
+        case 'eye': { const inp = el.querySelector('[data-k="password"]'); inp.type = inp.type === 'password' ? 'text' : 'password'; b.innerHTML = inp.type === 'password' ? I.eye : I.eyeOff; break; }
+        case 'eye-all':
+          showPw = !showPw;
+          $$('[data-k="password"]', list).forEach((x) => (x.type = showPw ? 'text' : 'password'));
+          $$('[data-ir="eye"]', list).forEach((x) => (x.innerHTML = showPw ? I.eyeOff : I.eye));
+          b.querySelector('span').textContent = showPw ? 'Hide passwords' : 'Show passwords';
+          rows.forEach((r, j) => (rowEl(j).querySelector('.ir-meta').innerHTML = metaHtml(r)));
+          break;
+        case 'src': { const pre = el.querySelector('.ir-raw'); pre.hidden = !pre.hidden; b.textContent = pre.hidden ? 'Show the original text' : 'Hide the original text'; break; }
+        case 'mode': rows[i].mode = b.dataset.m; dirty = true; el.querySelectorAll('[data-ir="mode"]').forEach((x) => x.classList.toggle('on', x === b)); break;
+      }
+    });
+    m.addEventListener('change', (ev) => { if (ev.target.dataset.ir === 'keep') { keepLeft = ev.target.checked; refreshCounts(); } });
+    m.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); doSave(); } });
+
+    const ov = m.closest('.overlay'), hardClose = ov._close;
+    ov._close = async () => {
+      if (dirty && !(await confirmDialog({ title: 'Discard this import?', body: 'Your changes on this screen will be lost. Nothing has been saved.', ok: 'Discard', danger: true }))) return;
+      hardClose();
+    };
+
+    function doSave() {
+      const now = Date.now(), fresh = [];
+      let updated = 0;
+      for (const r of rows) {
+        if (!r.on) continue;
+        const e = r.e;
+        if (!e.title.trim()) e.title = loginOf(e) || titleFromUrl(e.url) || 'Untitled';
+        if (r.conflict && r.mode === 'update' && byId(r.conflict.id)) {
+          const old = r.conflict;
+          old.history = [{ p: old.password, t: now }, ...(old.history || [])].slice(0, 20);
+          old.password = e.password; old.pwChanged = now; old.updated = now; old.breach = null;
+          for (const k of ['url', 'totp', 'notes']) if (!old[k] && e[k]) old[k] = e[k];
+          if (e.codes.length && !old.codes.length) old.codes = e.codes;
+          updated++;
+          fresh.push(old);
+          continue;
+        }
+        e.created = e.updated = e.pwChanged = now;
+        S.vault.entries.push(e);
+        fresh.push(e);
+      }
+      if (keepLeft && leftCount) {
+        const note = normalizeEntry({ title: `Unsorted lines from ${leftovers.map((l) => l.name).join(', ')}`, notes: leftovers.map((l) => l.lines.map((x) => x.text).join('\n')).join('\n\n'), tags: ['imported'] });
+        S.vault.entries.push(note);
+      }
+      save();
+      hardClose();
+      S.filter = null; S.query = '';
+      setView('all');
+      renderSide();
+      const added = fresh.length - updated;
+      toast(`Saved ${added} login${added === 1 ? '' : 's'}${updated ? `, updated ${updated}` : ''}`, { sub: 'Delete the original file now: it is still plain text', duration: 6000 });
+      const withPw = fresh.filter((e) => e.password);
+      refreshScores(withPw).then(() => { if (set().autoBreach && withPw.length) checkBreaches(withPw, true); });
+    }
+  } });
+}
+
+// Drop files anywhere on the window.
+let dropEl = null;
+function dropZone(show) {
+  if (!show) { dropEl?.classList.add('out'); const el = dropEl; dropEl = null; setTimeout(() => el?.remove(), 160); return; }
+  if (dropEl) return;
+  dropEl = document.createElement('div');
+  dropEl.className = 'dropzone';
+  dropEl.innerHTML = S.vault
+    ? `<div class="dz-card">${I.upload}<b>Drop to import</b><span>Brave, Chrome, Edge or Firefox CSV · notes .txt · JSON · .noct backup</span><small>You check every login before anything is saved</small></div>`
+    : `<div class="dz-card">${I.lock}<b>Unlock first</b><span>Then drop the file again</span></div>`;
+  document.body.appendChild(dropEl);
+}
+appWin.onDragDropEvent?.((ev) => {
+  const p = ev.payload;
+  if (p.type === 'enter') dropZone(true);
+  else if (p.type === 'leave') dropZone(false);
+  else if (p.type === 'drop') { dropZone(false); if (p.paths?.length) importPaths(p.paths); }
+}).catch?.((x) => console.error(x));
 async function doExport(kind) {
   try {
     if (kind === 'backup') {

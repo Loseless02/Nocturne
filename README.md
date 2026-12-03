@@ -41,6 +41,8 @@ Vault location: `%APPDATA%\dev.atherion.nocturne\vault.noct`. There is no recove
 
 Import CSV from Chrome, Edge, Brave, Firefox, Bitwarden, 1Password, LastPass or Proton Pass, Bitwarden JSON, or a Nocturne backup. Export an encrypted `.noct` backup, or plain JSON/CSV for moving to another app.
 
+Old passwords in a `.txt`? Drop it on the window. Nocturne reads the usual layouts (`şifre: …` / `mail: …` lines, `instagram - user - pass` one-liners, a service name with the login and password under it) in UTF-8, UTF-16 or Turkish ANSI. Nothing is saved straight away: a review screen lists every login with what it guessed, what is missing (no username, no password, no service name), duplicates already in the vault, and lines it could not place, so you can fix or skip each one first.
+
 ## Build
 
 Requires Rust and Node.

@@ -467,9 +467,46 @@ fn read_text(path: String) -> Result<String, String> {
     if meta.len() > MAX_IMPORT_BYTES {
         return Err("File is too large to import (50 MB max).".to_string());
     }
-    let bytes = fs::read(&path).map_err(err)?;
-    let text = String::from_utf8_lossy(&bytes).to_string();
-    Ok(text.trim_start_matches('\u{feff}').to_string())
+    let bytes = Zeroizing::new(fs::read(&path).map_err(err)?);
+    Ok(decode_text(&bytes))
+}
+
+/// Notes files on Windows come as UTF-8, UTF-16 (Notepad "Unicode") or the old
+/// Turkish ANSI code page (Windows-1254). Read all three so ş/ğ/ı survive.
+fn decode_text(b: &[u8]) -> String {
+    let utf16 = |rest: &[u8], le: bool| {
+        let units: Vec<u16> = rest.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        String::from_utf16_lossy(&units)
+    };
+    if let Some(rest) = b.strip_prefix(&[0xFF, 0xFE]) {
+        return utf16(rest, true);
+    }
+    if let Some(rest) = b.strip_prefix(&[0xFE, 0xFF]) {
+        return utf16(rest, false);
+    }
+    let b = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b);
+    match std::str::from_utf8(b) {
+        Ok(s) => s.to_string(),
+        Err(_) => b.iter().map(|&c| cp1254(c)).collect(),
+    }
+}
+
+fn cp1254(c: u8) -> char {
+    const HIGH: [u16; 32] = [
+        0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x8E, 0x8F,
+        0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x9E, 0x0178,
+    ];
+    let u = match c {
+        0x80..=0x9F => HIGH[(c - 0x80) as usize] as u32,
+        0xD0 => 0x011E,
+        0xDD => 0x0130,
+        0xDE => 0x015E,
+        0xF0 => 0x011F,
+        0xFD => 0x0131,
+        0xFE => 0x015F,
+        _ => c as u32,
+    };
+    char::from_u32(u).unwrap_or('\u{FFFD}')
 }
 
 #[tauri::command]
@@ -657,4 +694,24 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("failed to start Nocturne");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_text;
+
+    #[test]
+    fn reads_turkish_notes_in_any_encoding() {
+        let want = "şifre: Ğüİı ç";
+        assert_eq!(decode_text(want.as_bytes()), want);
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(want.as_bytes());
+        assert_eq!(decode_text(&bom), want);
+        let mut le = vec![0xFF, 0xFE];
+        for u in want.encode_utf16() { le.extend_from_slice(&u.to_le_bytes()); }
+        assert_eq!(decode_text(&le), want);
+        // Windows-1254 bytes for the same text.
+        let ansi = [0xFE, b'i', b'f', b'r', b'e', b':', b' ', 0xD0, 0xFC, 0xDD, 0xFD, b' ', 0xE7];
+        assert_eq!(decode_text(&ansi), want);
+    }
 }
